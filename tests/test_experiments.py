@@ -8,6 +8,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from cpu_workers import available_cpus, cgroup_cpu_quota
 from experiments import benchmark_row, default_sweep, output_dir, parser, search_command
+from parallel_search import ensemble_summary, worker_plan
 
 
 class CpuCapacityTest(unittest.TestCase):
@@ -83,6 +84,48 @@ class ExperimentTest(unittest.TestCase):
             (directory / "best.json").touch()
             with self.assertRaises(ValueError):
                 output_dir("archive-smoke", directory)
+
+
+class MultiProcessTest(unittest.TestCase):
+    def test_auto_balances_parallel_workers_on_cloud_allocations(self):
+        for capacity, workers in ((16, [8, 8]), (32, [8] * 4), (64, [8] * 8), (19, [10, 9]), (4, [4])):
+            with self.subTest(capacity=capacity):
+                self.assertEqual(worker_plan(capacity, None, None), workers)
+        self.assertEqual(worker_plan(32, 8, 4), [4] * 8)
+        self.assertEqual(worker_plan(64, 1, None), [64])
+        with self.assertRaises(ValueError):
+            worker_plan(16, 4, 8)
+
+    def test_ensemble_and_scale_keep_separate_budgets(self):
+        root = parser()
+        scale = root.parse_args(["archive-scale"])
+        self.assertFalse(hasattr(scale, "processes"))
+        ensemble = root.parse_args(["archive-ensemble", "--processes", "2", "--rng-seed", "0"])
+        cmd = search_command(ensemble, Path("process-02"), 8, seed=1)
+        self.assertEqual(cmd[cmd.index("--rng-seed") + 1], "1")
+        self.assertEqual(cmd[cmd.index("--max-ticks") + 1], "10000000")
+        self.assertIn("--from-scratch", cmd)
+        self.assertNotIn("--seed", cmd)
+
+    def test_winner_must_have_finished_with_bit_exact_verification(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            runs = []
+            for index, (finish, verified) in enumerate(((1150, True), (1050, True), (950, False)), start=1):
+                name = f"process-{index:02d}"
+                run_dir = directory / name
+                run_dir.mkdir()
+                (run_dir / "best.json").write_text(f'{{"id": {index}}}')
+                (run_dir / "metrics.json").write_text(json.dumps({
+                    "search": {"ticks": 10},
+                    "optimized": {"raceMs": int(finish), "continuousFinishMs": finish},
+                    "verification": dict(done="finished", rescues=0, standardErrors=0, bitExact=verified),
+                }))
+                runs.append(dict(name=name, returnCode=0, threads=4))
+            summary = ensemble_summary(directory, runs, 10)
+            self.assertEqual(summary["winner"], "process-02")
+            self.assertEqual(summary["totalWorkerThreads"], 12)
+            self.assertEqual(json.loads((directory / "best.json").read_text()), {"id": 2})
 
 
 if __name__ == "__main__":

@@ -1354,9 +1354,10 @@ struct ArchiveEntry {
 
 class Search {
  public:
-  Search(const Scene& scene, int count, double seconds, std::filesystem::path output, bool diverse)
+  Search(const Scene& scene, int count, double seconds, std::filesystem::path output, bool diverse, uint32_t rngSeed)
       : main(scene), workers(scene, count), output(std::move(output)), diverse(diverse), start(Clock::now()),
-        deadline(start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds))) {}
+        deadline(start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds))),
+        rngSeed(rngSeed) {}
 
   void run(const std::optional<Timeline>& seed, bool telemetryOnly = false) {
     std::cout << std::setprecision(17);
@@ -1433,6 +1434,7 @@ class Search {
   bool diverse;
   Clock::time_point start, deadline, lastReport = start;
   const std::optional<double> cpuStart = processCpuSeconds();
+  const uint32_t rngSeed;
   uint64_t lastTicks = 0, candidates = 0, throughGate = 0, evaluatedFinishes = 0, seedInput = 0;
   int lookaheadDecisions = 0, hotCandidates = 0;
   unsigned serial = 0;
@@ -1933,7 +1935,7 @@ class Search {
     if (fork) beam.front().plan.pulses[0] =
         pulseAt(heldSteering & (Left | Right), 0, 12, 0, held.drift ? 12 : 0);
     std::vector<Branch> finishes;
-    std::mt19937 rng(0x8ad33d7u + 1639 * round);
+    std::mt19937 rng(rngSeed + 1639u * round);
     lookaheadDecisions = hotCandidates = 0;
     int furthestGate = root.history->gate;
     std::vector<Branch> previous;
@@ -2207,12 +2209,13 @@ int main(int argc, char** argv) {
                                               0, static_cast<int>(frames.size())));
       return 0;
     }
-    if (argc < 6 || argc > 12)
+    if (argc < 6)
       throw std::runtime_error("usage: kart-native-search SCENE.kns SEED.edges|--from-scratch WORK-DIR SECONDS THREADS [--diverse]");
     const double seconds = std::stod(argv[4]);
     const int threads = std::stoi(argv[5]);
     bool diverse = false, requireFinish = false, telemetryOnly = false, archiveScale = false, allowNoFinish = false;
     uint64_t maxTicks = 0;
+    std::optional<uint32_t> rngSeed;
     for (int i = 6; i < argc; ++i) {
       const std::string option = argv[i];
       if (option == "--algorithm" && !archiveScale && i + 1 < argc && std::string(argv[i + 1]) == "archive-scale") {
@@ -2224,6 +2227,13 @@ int main(int argc, char** argv) {
           throw std::runtime_error("invalid simulation tick budget");
         maxTicks = std::stoull(amount);
         if (!maxTicks) throw std::runtime_error("simulation tick budget must be positive");
+      } else if (option == "--rng-seed" && !rngSeed && i + 1 < argc) {
+        const std::string amount = argv[++i];
+        if (amount.empty() || amount.find_first_not_of("0123456789") != std::string::npos)
+          throw std::runtime_error("invalid random number seed");
+        const auto value = std::stoull(amount);
+        if (value > std::numeric_limits<uint32_t>::max()) throw std::runtime_error("invalid random number seed");
+        rngSeed = static_cast<uint32_t>(value);
       } else if (option == "--allow-no-finish" && !allowNoFinish) allowNoFinish = true;
       else if (option == "--diverse" && !diverse) diverse = true;
       else if (option == "--telemetry-only" && !telemetryOnly && std::string(argv[2]) != "--from-scratch")
@@ -2260,8 +2270,9 @@ int main(int argc, char** argv) {
       seed = readTimeline(input);
     }
     std::filesystem::create_directories(argv[3]);
-    if (archiveScale) archive_scale::Explorer(scene, threads, argv[3]).run(maxTicks, allowNoFinish);
-    else Search(scene, threads, seconds, argv[3], diverse).run(seed, telemetryOnly);
+    if (archiveScale) archive_scale::Explorer(scene, threads, argv[3], rngSeed.value_or(0xd8c51349u))
+        .run(maxTicks, allowNoFinish);
+    else Search(scene, threads, seconds, argv[3], diverse, rngSeed.value_or(0x8ad33d7u)).run(seed, telemetryOnly);
   } catch (const std::exception& error) {
     std::cerr << "kart-native-search: " << error.what() << '\n';
     return 1;

@@ -14,9 +14,11 @@ import time
 from typing import Any
 
 from cpu_workers import MAX_THREADS, available_cpus
+from parallel_search import ensemble_summary, run_processes, worker_plan
 from run_search import ROOT, SUBMODULE, configure, engine_environment
 
 SEARCH = ROOT / "scripts" / "run_search.py"
+RNG_SPAN = 2**32
 
 
 def positive_int(text: str) -> int:
@@ -38,6 +40,16 @@ def thread_number(text: str) -> int:
 
 def threads(text: str) -> int | None:
     return None if text == "auto" else thread_number(text)
+
+
+def rng_seed(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("随机数种子需要整数。") from error
+    if not 0 <= value < RNG_SPAN:
+        raise argparse.ArgumentTypeError("随机数种子应为 0–4294967295。")
+    return value
 
 
 def thread_list(text: str) -> list[int]:
@@ -62,22 +74,30 @@ def parser() -> argparse.ArgumentParser:
     race.add_argument("--laps", type=int, help="零种子默认 2 圈")
 
     options = argparse.ArgumentParser(add_help=False)
-    options.add_argument("--threads", type=threads, metavar="auto|N", help="默认自动探测可用 CPU")
+    options.add_argument("--threads", type=threads, metavar="auto|N", help="每个进程的 C++ 工作线程数")
+    options.add_argument("--rng-seed", type=rng_seed, help="只控制搜索随机数，不读取指法")
+    parallel = argparse.ArgumentParser(add_help=False)
+    parallel.add_argument("--processes", type=threads, metavar="auto|N",
+                          help="独立搜索进程数，默认按实际可用 CPU 自动分配")
     options.add_argument("--wandb", choices=("off", "offline", "online"), default="off")
 
     for name, budget, help_text in (
         ("archive-smoke", 10_000_000, "零种子归档，验证环境和首个检查点"),
         ("archive-scale", 640_000_000, "零种子归档，连续倍增算力实验"),
+        ("archive-ensemble", 10_000_000, "多进程零种子归档，汇总最快完赛"),
     ):
-        mode = commands.add_parser(name, parents=[resource, race, options], help=help_text)
-        mode.add_argument("--max-ticks", type=positive_int, default=budget)
+        parents = [resource, race, options]
+        if name == "archive-ensemble":
+            parents.append(parallel)
+        mode = commands.add_parser(name, parents=parents, help=help_text)
+        mode.add_argument("--max-ticks", type=positive_int, default=budget, help="每个进程的精确拍数预算")
 
     for name, help_text in (
         ("pulse-scratch", "零种子脉冲搜索"),
         ("pulse-seeded", "从已验证指法分叉做脉冲搜索"),
     ):
-        mode = commands.add_parser(name, parents=[resource, race, options], help=help_text)
-        mode.add_argument("--budget-seconds", type=float, default=240)
+        mode = commands.add_parser(name, parents=[resource, race, options, parallel], help=help_text)
+        mode.add_argument("--budget-seconds", type=float, default=240, help="每个进程的搜索秒数")
         if name == "pulse-seeded":
             mode.add_argument("--seed", type=Path, required=True)
         mode.add_argument("--diverse", action="store_true", help="同时保存经过验证的多样轨迹")
@@ -107,8 +127,9 @@ def output_dir(experiment: str, target: Path | None) -> Path:
     return target
 
 
-def search_command(args: argparse.Namespace, directory: Path, count: int, benchmark: bool = False) -> list[str]:
-    command = [sys.executable, str(SEARCH), "--wandb", getattr(args, "wandb", "off")]
+def search_command(args: argparse.Namespace, directory: Path, count: int, benchmark: bool = False,
+                   *, seed: int | None = None, prepare: bool = False) -> list[str]:
+    command = [sys.executable, str(SEARCH), "--wandb", "off" if prepare else getattr(args, "wandb", "off")]
     for key in ("resources", "node_modules"):
         value = getattr(args, key)
         if value is not None:
@@ -133,6 +154,11 @@ def search_command(args: argparse.Namespace, directory: Path, count: int, benchm
         command.extend(("--max-ticks", str(args.max_ticks)))
     if benchmark:
         command.append("--allow-no-finish")
+    actual_seed = getattr(args, "rng_seed", None) if seed is None else seed
+    if actual_seed is not None:
+        command.extend(("--rng-seed", str(actual_seed)))
+    if prepare:
+        command.append("--prepare-only")
     return command
 
 
@@ -186,6 +212,40 @@ def bench_cpu(args: argparse.Namespace, directory: Path, cpu: dict[str, Any]) ->
                       f"{row['ticks_per_second']:,.0f} 拍/秒", flush=True)
 
 
+def launch_search(args: argparse.Namespace, directory: Path, capacity: int) -> None:
+    counts = worker_plan(capacity, getattr(args, "processes", 1), args.threads)
+    print(f"搜索进程 {len(counts)} 个，各进程 C++ 工作线程 {counts}", flush=True)
+    if len(counts) == 1:
+        subprocess.run(search_command(args, directory, counts[0]), check=True)
+        return
+    start = time.monotonic()
+    # Build and export the scene once before the searches share the build cache.
+    preparation = directory / "prepare.log"
+    print(f"准备共享构建和场景，日志 {preparation}", flush=True)
+    with preparation.open("w", encoding="utf-8") as log:
+        subprocess.run(search_command(args, directory, 1, prepare=True), check=True,
+                       stdout=log, stderr=subprocess.STDOUT)
+    archive = args.experiment == "archive-ensemble"
+    base = args.rng_seed
+    if base is None:
+        base = 0xd8c51349 if archive else 0x8ad33d7
+    runs = []
+    jobs = []
+    for index, count in enumerate(counts):
+        name = f"process-{index + 1:02d}"
+        child = directory / name
+        child.mkdir()
+        seed = (base + index) % RNG_SPAN
+        runs.append({"name": name, "threads": count, "rngSeed": seed})
+        jobs.append((child, search_command(args, child, count, benchmark=archive, seed=seed)))
+    for run, code in zip(runs, run_processes(directory, jobs), strict=True):
+        run["returnCode"] = code
+    summary = ensemble_summary(directory, runs, time.monotonic() - start)
+    if summary["winner"] is None:
+        raise RuntimeError(f"所有进程均无已核验完赛。请查看 {directory / 'ensemble.json'}。")
+    print(f"最快进程 {summary['winner']}，汇总 {directory / 'ensemble.json'}", flush=True)
+
+
 def main() -> int:
     args = parser().parse_args()
     try:
@@ -203,9 +263,7 @@ def main() -> int:
             if args.experiment == "bench-cpu":
                 bench_cpu(args, directory, cpu)
             else:
-                count = args.threads or cpu["auto_workers"]
-                print(f"使用 {count} 个物理推演工作线程", flush=True)
-                subprocess.run(search_command(args, directory, count), check=True)
+                launch_search(args, directory, cpu["auto_workers"])
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"kart-search-lab: {error}", file=sys.stderr)

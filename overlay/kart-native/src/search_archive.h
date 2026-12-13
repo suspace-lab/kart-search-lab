@@ -246,8 +246,8 @@ struct Lineage {
 
 class Explorer {
  public:
-  Explorer(const Scene& scene, int threads, std::filesystem::path directory)
-      : main(scene), workers(scene, threads), directory(std::move(directory)), start(Clock::now()) {}
+  Explorer(const Scene& scene, int threads, std::filesystem::path directory, uint32_t rngSeed)
+      : main(scene), workers(scene, threads), directory(std::move(directory)), start(Clock::now()), rng(rngSeed) {}
 
   void run(uint64_t limit, bool allowNoFinish) {
     std::cout << std::setprecision(17);
@@ -289,7 +289,7 @@ class Explorer {
   std::filesystem::path directory;
   Clock::time_point start, lastReport = start;
   const std::optional<double> cpuStart = processCpuSeconds();
-  std::mt19937 rng{0xd8c51349};
+  std::mt19937 rng;
   Geodesic geometry;
   std::unique_ptr<Layers> archive;
   EntryPtr origin;

@@ -443,13 +443,15 @@ def run(args):
     if race.start_slot != 0:
         raise ValueError("原有 kart-native-env --replay 使用 0 号起步位，搜索输出也使用这个起步位。")
     search_event("configuration", dict(algorithm=args.algorithm, track=race.track, kart=race.kart, laps=race.laps,
-                                       threads=args.threads, maxTicks=args.max_ticks,
+                                       threads=args.threads, maxTicks=args.max_ticks, rngSeed=args.rng_seed,
                                        budgetSeconds=None if archive else args.budget_seconds))
     search = native_engine.binary(build=True, search=True)
     native = native_engine.binary()
     if not search or not native:
         raise RuntimeError("未找到可运行的 C++ 搜索或重放程序。")
     track, scene, js = prepare(race, native)
+    if args.prepare_only:
+        return
     with tempfile.TemporaryDirectory(prefix="kart-search-") as directory:
         scratch = Path(directory)
         source, data = (None, None) if args.from_scratch else choose_seed(
@@ -488,8 +490,10 @@ def run(args):
                 command_line.append("--allow-no-finish")
         if args.diverse_dir:
             command_line.append("--diverse")
+        if args.rng_seed is not None:
+            command_line.extend(("--rng-seed", str(args.rng_seed)))
         metrics = {"seed": str(source) if source else None, "seedInputHash": original_hash,
-                   "explicitSeedInputHash": seed_hash, "threads": args.threads,
+                   "explicitSeedInputHash": seed_hash, "threads": args.threads, "rngSeed": args.rng_seed,
                    "budgetSeconds": args.budget_seconds, "improvements": [], "diverse": [], "rounds": []}
         if archive:
             metrics.update(algorithm="archive-scale", budgetSeconds=None, maxTicks=args.max_ticks, checkpoints=[])
@@ -706,6 +710,8 @@ def main(argv=None):
     parser.add_argument("--algorithm", choices=("pulse", "archive-scale"), default="pulse")
     parser.add_argument("--max-ticks", type=int, help="archive-scale 的精确搜索物理拍数")
     parser.add_argument("--allow-no-finish", action="store_true", help="仅吞吐测试可在无完赛的情况下交付精确预算指标")
+    parser.add_argument("--prepare-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--rng-seed", type=int, help="仅控制搜索随机数，不读取种子指法")
     parser.add_argument("--budget-seconds", type=float, default=120)
     parser.add_argument("--threads", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--out", type=lambda name: Path(name).resolve(), default=config.LOCAL / "search-best.json")
@@ -719,6 +725,8 @@ def main(argv=None):
         parser.error("--max-ticks 和 --allow-no-finish 仅用于 archive-scale。")
     if not math.isfinite(args.budget_seconds) or not 0 < args.budget_seconds <= 86400 or not 1 <= args.threads <= 256:
         parser.error("搜索预算应为 0–86400 秒之间的正数，线程数应为 1–256。")
+    if args.rng_seed is not None and not 0 <= args.rng_seed < 2**32:
+        parser.error("搜索随机数种子应为 0–4294967295。")
     if args.track is not None and not fingering.TRACK.fullmatch(args.track):
         parser.error("赛道编号只允许字母、数字及下划线（最多 64 字符）。")
     if args.kart is not None and not 0 <= args.kart <= 65535:
