@@ -1,0 +1,12 @@
+/.build/
+/.venv/
+/runs/
+/wandb/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+.netrc
+_netrc
+*.pem
+*.key

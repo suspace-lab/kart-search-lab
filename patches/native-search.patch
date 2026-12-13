@@ -1,0 +1,172 @@
+diff --git a/kart-native/build.bat b/kart-native/build.bat
+index 7f6a718d..3a16698a 100644
+--- a/kart-native/build.bat
++++ b/kart-native/build.bat
+@@ -7,27 +7,34 @@ rem fast-math, so every operation rounds the way the JS engine's does.
+ setlocal
+ cd /d "%~dp0"
+ if not exist build mkdir build
+-set SRC=src\driving_core.cpp src\driving_tires.cpp src\driving_contact.cpp src\driving_state.cpp src\world.cpp src\obstacles.cpp src\scene.cpp src\env.cpp src\rl.cpp src\server.cpp
++set CORE=src\driving_core.cpp src\driving_tires.cpp src\driving_contact.cpp src\driving_state.cpp src\world.cpp src\obstacles.cpp src\scene.cpp src\env.cpp
++set SRC=%CORE% src\rl.cpp src\server.cpp
+ set OUT=build\kart-native-env.exe
++set SEARCH=build\kart-native-search.exe
+ 
+ where clang++ >nul 2>nul
+ if not errorlevel 1 (
+   clang++ -std=c++17 -O2 -ffp-contract=off -fno-fast-math -o %OUT%.tmp %SRC% || exit /b 1
++  clang++ -std=c++17 -O2 -ffp-contract=off -fno-fast-math -DKART_SEARCH_TELEMETRY -o %SEARCH%.tmp %CORE% src\search.cpp || exit /b 1
+   goto done
+ )
+ where g++ >nul 2>nul
+ if not errorlevel 1 (
+   g++ -std=c++17 -O2 -ffp-contract=off -fno-fast-math -static -o %OUT%.tmp %SRC% || exit /b 1
++  g++ -std=c++17 -O2 -ffp-contract=off -fno-fast-math -static -pthread -DKART_SEARCH_TELEMETRY -o %SEARCH%.tmp %CORE% src\search.cpp || exit /b 1
+   goto done
+ )
+ where cl >nul 2>nul
+ if not errorlevel 1 (
+   cl /nologo /utf-8 /std:c++17 /O2 /EHsc /fp:strict /Fe:%OUT%.tmp /Fo:build\ %SRC% || exit /b 1
++  cl /nologo /utf-8 /std:c++17 /O2 /EHsc /fp:strict /DKART_SEARCH_TELEMETRY /Fe:%SEARCH%.tmp /Fo:build\ %CORE% src\search.cpp || exit /b 1
+   goto done
+ )
+ echo kart-native: no C++ compiler found. Install LLVM (clang++) or MinGW-w64 (g++), or run this from a Visual Studio x64 prompt. 1>&2
+ exit /b 1
+ 
+ :done
+-move /y %OUT%.tmp %OUT% >nul
++move /y %OUT%.tmp %OUT% >nul || exit /b 1
+ echo built %OUT%
++move /y %SEARCH%.tmp %SEARCH% >nul || exit /b 1
++echo built %SEARCH%
+diff --git a/kart-native/build.sh b/kart-native/build.sh
+index d42a194e..de69515d 100755
+--- a/kart-native/build.sh
++++ b/kart-native/build.sh
+@@ -1,5 +1,5 @@
+ #!/bin/sh
+-# Builds the native env server into kart-native/build/. Needs a C++17 compiler (clang++ or g++).
++# Builds the native env server and trajectory search into kart-native/build/. Needs a C++17 compiler.
+ #   sh build.sh            optimized build
+ #   sh build.sh check      also builds and runs the math parity test against this machine's Node
+ # The floating-point flags are part of the engine: no contraction of a*b+c into a fused multiply-add and no
+@@ -13,10 +13,15 @@ if [ -z "$CXX" ]; then
+ fi
+ FLAGS="-std=c++17 -O2 -flto -ffp-contract=off -fno-fast-math -Wall -Wextra -Wno-unused-parameter"
+ mkdir -p build
+-$CXX $FLAGS -o build/kart-native-env.tmp src/driving_core.cpp src/driving_tires.cpp src/driving_contact.cpp \
+-  src/driving_state.cpp src/world.cpp src/obstacles.cpp src/scene.cpp src/env.cpp src/rl.cpp src/server.cpp
+-mv build/kart-native-env.tmp build/kart-native-env
++CORE="src/driving_core.cpp src/driving_tires.cpp src/driving_contact.cpp src/driving_state.cpp src/world.cpp src/obstacles.cpp src/scene.cpp src/env.cpp"
++TEMP="$(mktemp -d build/.compile.XXXXXX)"
++trap 'rm -rf "$TEMP"' EXIT
++$CXX $FLAGS -o "$TEMP/kart-native-env" $CORE src/rl.cpp src/server.cpp
++mv "$TEMP/kart-native-env" build/kart-native-env
+ echo "built build/kart-native-env with $CXX"
++$CXX $FLAGS -pthread -DKART_SEARCH_TELEMETRY -o "$TEMP/kart-native-search" $CORE src/search.cpp
++mv "$TEMP/kart-native-search" build/kart-native-search
++echo "built build/kart-native-search with $CXX"
+ if [ "$1" = "check" ]; then
+   $CXX $FLAGS -o build/mathcheck tests/mathcheck.cpp
+   node tests/mathcheck.mjs 400000 | ./build/mathcheck
+diff --git a/kart-native/src/driving_state.cpp b/kart-native/src/driving_state.cpp
+index 95df421f..667ad7be 100644
+--- a/kart-native/src/driving_state.cpp
++++ b/kart-native/src/driving_state.cpp
+@@ -2,6 +2,9 @@
+ // reset-runtime,rail-transitions,rail-capture,rail-frame,rail-dynamics}.ts
+ #include "vehicle.h"
+ #include "track.h"
++#ifdef KART_SEARCH_TELEMETRY
++#include "search_telemetry.h"
++#endif
+ 
+ namespace kart {
+ 
+@@ -234,6 +237,9 @@ bool startVehicleNormalBooster(Vehicle& vehicle, const DrivingInput& input) {
+   runtime.stateRemainingMs = duration;
+   state.boostTime = duration * 0.001;
+   if (!runtime.raceMotionLocked) {
++#ifdef KART_SEARCH_TELEMETRY
++    if (searchTickProbe) searchTickProbe->boost(SearchBoostEvent::Nitro);
++#endif
+     runtime.resultBoosterCount = u32(runtime.resultBoosterCount + 1);
+     runtime.chargerBoosterUses += 1;
+     if (runtime.chargerEnabled && !runtime.chargerActive) runtime.chargerPendingUses += 1;
+@@ -586,6 +592,9 @@ void setVehicleDualBoostAuto(Vehicle& vehicle, bool enabled, double kartId) {
+ 
+ /** The drift-exit instant boost: physics state 2 for `driftBoostTick` (0.5 s without one). */
+ static void startDriftInstantBoost(Vehicle& vehicle) {
++#ifdef KART_SEARCH_TELEMETRY
++  if (searchTickProbe) searchTickProbe->boost(SearchBoostEvent::Mini);
++#endif
+   Runtime& runtime = vehicle.runtime;
+   runtime.driftLifecycleB50 = 0;
+   runtime.driftLifecycleB44 = truthy(vehicle.tuning.driftBoostTick)
+diff --git a/kart-native/src/driving_tires.cpp b/kart-native/src/driving_tires.cpp
+index 31ed907f..ec6c530d 100644
+--- a/kart-native/src/driving_tires.cpp
++++ b/kart-native/src/driving_tires.cpp
+@@ -2,6 +2,9 @@
+ // orientation-integration}.ts
+ #include "vehicle.h"
+ #include "track.h"
++#ifdef KART_SEARCH_TELEMETRY
++#include "search_telemetry.h"
++#endif
+ 
+ namespace kart {
+ 
+@@ -215,6 +218,9 @@ void applySteeringTireForces(Vehicle& vehicle, double seconds, const DrivingInpu
+ 
+   const double totalGrip = f32(frontGrip + rearGrip);
+   const double yawTorque = f32(f32(HALF_WHEELBASE * frontGrip) - f32(HALF_WHEELBASE * rearGrip));
++#ifdef KART_SEARCH_TELEMETRY
++  if (ordinaryTurn && steer != 0 && searchTickProbe) searchTickProbe->ordinarySteering = true;
++#endif
+   const double cornerDrag = f32(ordinaryTurn ? f32(-js::abs(totalGrip)) * f32(tuning.cornerDrawFactor) : 0);
+   Vec3& transverseForce = vehicle.scratch.v0;
+   transverseForce.x = f32(f32(f32(body.right.x * totalGrip) + f32(f32(-body.forward.x) * cornerDrag)) + f32(body.up.x * f32(0)));
+diff --git a/kart-train/webclone/rl/native_engine.py b/kart-train/webclone/rl/native_engine.py
+index 28f020c0..a25364f6 100644
+--- a/kart-train/webclone/rl/native_engine.py
++++ b/kart-train/webclone/rl/native_engine.py
+@@ -22,6 +22,7 @@ from pathlib import Path
+ HERE = Path(__file__).resolve().parent
+ ENGINES = ("js", "native")
+ BINARY = "kart-native-env.exe" if os.name == "nt" else "kart-native-env"
++SEARCH_BINARY = "kart-native-search.exe" if os.name == "nt" else "kart-native-search"
+ DUMPER = "native-dump.mjs"
+ SETTING = HERE.parent / "local" / "engine.json"
+ # The env-server arguments a scene depends on, by position (bench/env-server.ts): track, laps, kart, equal
+@@ -93,20 +94,26 @@ def _executable(path):
+ 
+ 
+ def _stale(program, source):
+-    newest = max(path.stat().st_mtime for path in (source / "src").iterdir() if path.suffix in (".cpp", ".h"))
++    build_script = source / ("build.bat" if os.name == "nt" else "build.sh")
++    inputs = [path for path in (source / "src").iterdir() if path.suffix in (".cpp", ".h")
++              and (program.name != BINARY or path.name not in ("search.cpp", "search_archive.h"))]
++    if build_script.is_file():
++        inputs.append(build_script)
++    newest = max(path.stat().st_mtime for path in inputs)
+     return program.stat().st_mtime < newest
+ 
+ 
+-def binary(build=False):
++def binary(build=False, *, search=False):
+     """The native env server program, or None. With build=True it is compiled first when it is missing or older
+     than its sources and this computer has a C++ compiler."""
+-    packed = HERE / BINARY
++    name = SEARCH_BINARY if search else BINARY
++    packed = HERE / name
+     if packed.is_file():
+         return _executable(packed)
+     source = source_dir()
+     if source is None:
+         return None
+-    program = source / "build" / BINARY
++    program = source / "build" / name
+     if program.is_file() and not _stale(program, source):
+         return _executable(program)
+     if build and compiler():
