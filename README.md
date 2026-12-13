@@ -108,3 +108,54 @@ python -m pip install -r requirements-wandb.txt
 在搜索启动脚本上加 `--wandb online` 启用上传。直接调用 `run_search.py` 时把该选项放在 `--` 前。使用 `--wandb offline` 时在本机保存 W&B run，稍后可运行 `wandb sync <offline-run-directory>`。默认以 `--wandb off` 执行本地搜索。
 
 多进程搜索会把各进程记录到同一 W&B group。W&B 使用模拟拍数作为横轴，记录吞吐进度、历史最佳及经过双引擎验证的检查点。指标来自搜索器，包括活跃归档格、剪枝、动作粒度、圈速、3D 距离、加速、碰墙，以及启用的工作线程数、原生吞吐和平均 CPU 核数。W&B 进程只接收允许的标量指标，核验指法和完整 JSON 仍写在本机；构建、模拟和重放子进程的环境不含 W&B 密钥。
+
+## Antigravity 云端环境（Remote Agents）
+
+仓库根目录包含 [`.agents/environment.json`](.agents/environment.json)、[`scripts/remote-setup.sh`](scripts/remote-setup.sh) 和 [`AGENTS.md`](AGENTS.md)。在 `antigravity.google` 创建 Remote 项目并关联 `suspace-lab/kart-search-lab` 后，云端沙盒启动时会自动执行 `bash scripts/remote-setup.sh`：
+
+1. 以 `GIT_LFS_SKIP_SMUDGE=1` 初始化 `upstream/kartsim` submodule，避免首次启动阻塞在 3.5 GB Git LFS 下载上；
+2. 创建 `.venv` 并安装 `requirements-wandb.txt`；
+3. 如果项目环境变量配置了 `KART_RESOURCES_GCS`（例如 `gs://<bucket>/resources/p3553`）且已登录 `gcloud`，自动从 GCS 秒级同步 p3553 资源；也可设置 `KART_PULL_LFS=1` 走 Git LFS；
+4. 运行 `unittest` 校验工作区状态。
+
+推荐在 Antigravity **Project Settings → Environment** 中按需配置：
+
+- **Environment Variables**：`GCP_PROJECT`、`GCP_ZONE`（默认 `us-central1-a`）、`KART_GCP_BUCKET`、`KART_RESOURCES_GCS`、`WANDB_PROJECT`；
+- **Network Secrets / Secret Manager**：切勿将 `WANDB_API_KEY` 或 GCP Service Account 密钥写入仓库。
+
+## GCP 算力自动化（GCE Spot VM + GCS + Secret Manager）
+
+[`scripts/gcp-job.sh`](scripts/gcp-job.sh)（底层 [`scripts/gcp_compute.py`](scripts/gcp_compute.py) + [`scripts/gcp-worker-entrypoint.sh`](scripts/gcp-worker-entrypoint.sh)）用于把高核搜索任务一键派发到 GCP Compute Engine（默认 `c2d-highcpu-32` Spot 抢占式实例、Ubuntu 24.04 LTS），在运行期间定时向 GCS 同步检查点，并在抢占、失败或完成后自动回传日志与产物并销毁/关机实例。
+
+```sh
+# 1. 首次将本地 p3553 资源镜像同步到 GCS（后续云端 VM 走内网秒级拉取）
+scripts/gcp-job.sh sync-resources \
+  --resources /path/to/resource-mirror \
+  --bucket gs://<your-bucket> \
+  --create-bucket
+
+# 2. 预演命令（不实际创建 VM）
+scripts/gcp-job.sh launch archive-ensemble \
+  --bucket gs://<your-bucket> \
+  --machine-type c2d-highcpu-32 \
+  --dry-run -- --max-ticks 20000000
+
+# 3. 正式提交 Spot 算力任务（运行时自动从 Secret Manager 的 wandb-api-key 注入 W&B，结束后自动删除 VM）
+scripts/gcp-job.sh launch archive-scale \
+  --bucket gs://<your-bucket> \
+  --machine-type c2d-highcpu-32 \
+  --wandb online \
+  -- --max-ticks 640000000
+
+# 4. 查看运行状态、日志或拉回产物
+scripts/gcp-job.sh status
+scripts/gcp-job.sh logs <instance-name>
+scripts/gcp-job.sh pull <job-id> --bucket gs://<your-bucket>
+```
+
+主要选项：
+
+- `--no-spot`：使用按需实例替代 Spot 实例；
+- `--auto-shutdown delete|stop|keep`：任务结束后自动删除（默认 `delete`）、关机（`stop`）或保留（`keep`）实例；
+- `--wandb-secret`：Secret Manager 中的密钥名称（默认 `wandb-api-key`，仅注入到进程内存，不写入实例元数据、磁盘或日志）；
+- `--seed /path/to/seed.json`：`pulse-seeded` 实验会自动把本地种子先上传到 GCS 再传给云端 worker。

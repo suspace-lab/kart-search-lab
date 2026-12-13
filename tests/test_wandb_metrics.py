@@ -24,9 +24,13 @@ class MetricsTest(unittest.TestCase):
 
     def test_search_children_do_not_inherit_remote_credentials(self):
         with patch.dict(os.environ, {"WANDB_API_KEY": "unit-test", "GITHUB_TOKEN": "unit-test",
-                                     "GH_TOKEN": "unit-test", "KART_RESOURCE_ROOT": "resources"}):
+                                     "GH_TOKEN": "unit-test",
+                                     "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/sa.json",
+                                     "CLOUDSDK_AUTH_ACCESS_TOKEN": "unit-test",
+                                     "KART_RESOURCE_ROOT": "resources"}):
             self.assertEqual(child_environment()["KART_RESOURCE_ROOT"], "resources")
-            for key in ("WANDB_API_KEY", "GITHUB_TOKEN", "GH_TOKEN"):
+            for key in ("WANDB_API_KEY", "GITHUB_TOKEN", "GH_TOKEN",
+                        "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_AUTH_ACCESS_TOKEN"):
                 self.assertNotIn(key, child_environment())
 
     def test_wandb_records_verified_checkpoints_with_simulation_ticks(self):

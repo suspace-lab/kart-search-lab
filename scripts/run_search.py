@@ -24,8 +24,13 @@ CACHE = ROOT / ".build"
 
 def child_environment() -> dict[str, str]:
     # The simulator, build tools, npm and replay subprocesses do not need cloud credentials.
-    return {key: value for key, value in os.environ.items()
-            if not key.startswith("WANDB_") and key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    return {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("WANDB_") and key not in {
+            "GH_TOKEN", "GITHUB_TOKEN",
+            "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_AUTH_ACCESS_TOKEN",
+        }
+    }
 
 
 def engine_environment(stage: Path) -> dict[str, str]:
