@@ -141,6 +141,7 @@ CellKey keyFor(const Snapshot& s, const Geodesic::Sample& geo) {
 struct Lineage;
 
 struct Cell {
+  CellKey key{};
   EntryPtr elite;
   unsigned visits = 0;
   std::weak_ptr<const Lineage> successor{};
@@ -162,10 +163,19 @@ class Layers {
       ++rejected;
       return nullptr;
     }
-    auto& cell = map.emplace(key, Cell{label}).first->second;
+    auto& cell = map.emplace(key, Cell{key, label}).first->second;
     indices[gate].push_back(&cell);
     ++count;
     return &cell;
+  }
+
+  Cell* restore(int gate, CellKey key, const EntryPtr& label, unsigned visits,
+                std::weak_ptr<const Lineage> successor) {
+    auto& map = maps[gate];
+    auto [it, inserted] = map.emplace(key, Cell{key, label, visits, std::move(successor)});
+    if (!inserted) throw std::runtime_error("duplicate cell key in archive state checkpoint");
+    indices[gate].push_back(&it->second);
+    return &it->second;
   }
 
   const Cell* find(int gate, const CellKey& key) const {
@@ -175,6 +185,8 @@ class Layers {
   }
 
   std::vector<Cell*>& at(int gate) { return indices[gate]; }
+  const std::vector<Cell*>& at(int gate) const { return indices[gate]; }
+  size_t layerCount() const { return indices.size(); }
   size_t active(double bestTime) const {
     size_t result = 0;
     for (const auto& layer : indices)
@@ -244,10 +256,45 @@ struct Lineage {
   Finish finish{};
 };
 
+constexpr char StateMagic[8] = {'K', 'S', 'A', 'R', 'C', 'H', '0', '1'};
+
+template <class T>
+void writePod(std::ostream& out, const T& value) {
+  static_assert(std::is_trivially_copyable_v<T>);
+  out.write(reinterpret_cast<const char*>(&value), sizeof(T));
+}
+
+template <class T>
+T readPod(std::istream& in) {
+  static_assert(std::is_trivially_copyable_v<T>);
+  T value{};
+  if (!in.read(reinterpret_cast<char*>(&value), sizeof(T)))
+    throw std::runtime_error("unexpected end of archive state checkpoint");
+  return value;
+}
+
+void writeBytes(std::ostream& out, const void* data, size_t size) {
+  const uint32_t length = static_cast<uint32_t>(size);
+  writePod(out, length);
+  if (size) out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+}
+
+std::vector<uint8_t> readBytes(std::istream& in) {
+  const uint32_t length = readPod<uint32_t>(in);
+  std::vector<uint8_t> data(length);
+  if (length && !in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(length)))
+    throw std::runtime_error("truncated byte buffer in archive state checkpoint");
+  return data;
+}
+
 class Explorer {
  public:
-  Explorer(const Scene& scene, int threads, std::filesystem::path directory, uint32_t rngSeed)
-      : main(scene), workers(scene, threads), directory(std::move(directory)), start(Clock::now()), rng(rngSeed) {}
+  Explorer(const Scene& scene, int threads, std::filesystem::path directory, uint32_t rngSeed,
+           std::filesystem::path saveStatePath = {}, std::filesystem::path resumeStatePath = {},
+           double saveStateInterval = 0)
+      : main(scene), workers(scene, threads), directory(std::move(directory)),
+        saveStatePath(std::move(saveStatePath)), resumeStatePath(std::move(resumeStatePath)),
+        saveStateInterval(saveStateInterval), start(Clock::now()), rng(rngSeed) {}
 
   void run(uint64_t limit, bool allowNoFinish) {
     std::cout << std::setprecision(17);
@@ -258,19 +305,51 @@ class Explorer {
     last = static_cast<int>(std::ceil(total / GateMetres));
     archive = std::make_unique<Layers>(last);
     origin = std::make_shared<Entry>(Entry{std::move(state), {}});
-    insert(origin);
-    pilots = {{origin}};
+    if (!resumeStatePath.empty()) {
+      loadState(resumeStatePath, limit);
+    } else {
+      insert(origin);
+      pilots = {{origin}};
+    }
+    const auto prevTerm = !saveStatePath.empty() ? std::signal(SIGTERM, archiveSignalHandler) : SIG_DFL;
+    const auto prevInt = !saveStatePath.empty() ? std::signal(SIGINT, archiveSignalHandler) : SIG_DFL;
+    struct SignalGuard {
+      bool active;
+      void (*term)(int);
+      void (*intr)(int);
+      ~SignalGuard() {
+        if (active) {
+          std::signal(SIGTERM, term);
+          std::signal(SIGINT, intr);
+        }
+      }
+    } guard{!saveStatePath.empty(), prevTerm, prevInt};
+
     uint64_t checkpoint = std::min(limit, FirstMilestone);
+    while (checkpoint <= simulatedTicks() && checkpoint < limit) {
+      checkpoint = checkpoint > limit / 2 ? limit : checkpoint * 2;
+    }
     while (true) {
-      while (workers.ticks() < checkpoint) {
-        const auto ticks = workers.ticks();
+      while (simulatedTicks() < checkpoint) {
+        const auto ticks = simulatedTicks();
         Quota quota(checkpoint - ticks);
         if (elites.empty() || (ticks >= FirstMilestone && selectWave(ticks))) pilot(quota);
         else scale(quota);
-        if (ticks == workers.ticks()) throw std::runtime_error("archive made no progress against its simulation budget");
+        if (ticks == simulatedTicks()) throw std::runtime_error("archive made no progress against its simulation budget");
         heartbeat();
+        if (!saveStatePath.empty() && saveStateInterval > 0 &&
+            std::chrono::duration<double>(Clock::now() - lastStateSave).count() >= saveStateInterval) {
+          saveState(saveStatePath);
+        }
+        if (gArchiveStopSignal && !saveStatePath.empty()) {
+          saveState(saveStatePath);
+          std::cout << "INTERRUPTED " << simulatedTicks() << std::endl;
+          interrupted = true;
+          return;
+        }
       }
       checkpointReport(checkpoint);
+      if (!saveStatePath.empty()) saveState(saveStatePath);
       if (checkpoint == limit) break;
       checkpoint = checkpoint > limit / 2 ? limit : checkpoint * 2;
     }
@@ -283,12 +362,18 @@ class Explorer {
     std::cout << "FINAL " << best.ms << ' ' << elites.front()->edges.size() << ' ' << best.continuous << std::endl;
   }
 
+  bool wasInterrupted() const { return interrupted; }
+
  private:
   Simulator main;
   Workers workers;
-  std::filesystem::path directory;
-  Clock::time_point start, lastReport = start;
-  const std::optional<double> cpuStart = processCpuSeconds();
+  std::filesystem::path directory, saveStatePath, resumeStatePath;
+  double saveStateInterval = 0;
+  bool interrupted = false;
+  Clock::time_point start, lastReport = start, lastStateSave = start;
+  std::optional<double> cpuStart = processCpuSeconds();
+  uint64_t tickBase = 0;
+  double elapsedBase = 0;
   std::mt19937 rng;
   Geodesic geometry;
   std::unique_ptr<Layers> archive;
@@ -304,6 +389,8 @@ class Explorer {
   bool waveComplete = false;
   std::vector<unsigned> regionVisits;
   int finest = 16;
+
+  uint64_t simulatedTicks() const { return tickBase + workers.ticks(); }
 
   int gateOf(const Snapshot& s) const {
     return s.finished() ? last : std::clamp(static_cast<int>(s.progressMetres / GateMetres), 0, last - 1);
@@ -568,7 +655,7 @@ class Explorer {
       save(line->edges, filename);
       std::cout << "BEST " << metric.ms << ' ' << line->edges.size() << ' ' << metric.continuous << ' ' << filename
                 << " archive 0 " << line->edges.size() << " 0 " << (std::isfinite(old) ? old - metric.continuous : 0.)
-                << ' ' << workers.ticks() << ' ' << elapsed() << std::endl;
+                << ' ' << simulatedTicks() << ' ' << elapsed() << std::endl;
     }
   }
 
@@ -579,14 +666,350 @@ class Explorer {
     if (!file) throw std::runtime_error("could not save archive checkpoint");
   }
 
-  double elapsed() const { return std::chrono::duration<double>(Clock::now() - start).count(); }
+  double sessionElapsed() const { return std::chrono::duration<double>(Clock::now() - start).count(); }
+  double elapsed() const { return elapsedBase + sessionElapsed(); }
 
   void heartbeat() {
     const auto now = Clock::now();
     if (now - lastReport < std::chrono::seconds(5)) return;
     lastReport = now;
-    std::cout << "ARCHIVE_PROGRESS " << workers.ticks() << ' ' << archive->active(incumbent()) << ' ' << highGate << ' '
+    std::cout << "ARCHIVE_PROGRESS " << simulatedTicks() << ' ' << archive->active(incumbent()) << ' ' << highGate << ' '
               << elapsed() << std::endl;
+  }
+
+  void saveState(const std::filesystem::path& path) {
+    const auto begin = Clock::now();
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    auto tmp = path;
+    tmp += ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("could not open archive state checkpoint for writing");
+
+    out.write(StateMagic, sizeof(StateMagic));
+    writePod<double>(out, total);
+    writePod<int32_t>(out, last);
+    writePod<uint64_t>(out, origin->state.trace);
+    writePod<uint64_t>(out, simulatedTicks());
+    writePod<double>(out, elapsed());
+    writePod<uint64_t>(out, main.ticks);
+    writePod<int32_t>(out, highGate);
+    writePod<int32_t>(out, coldWindow);
+    writePod<int32_t>(out, resetCount);
+    writePod<int32_t>(out, finest);
+    writePod<uint64_t>(out, files);
+    writePod<uint64_t>(out, attempts);
+    writePod<uint64_t>(out, accepted);
+    writePod<uint64_t>(out, prunes);
+    writePod<uint64_t>(out, visits);
+    writePod<uint64_t>(out, cascades);
+    writePod<uint64_t>(out, repeatAt);
+    writePod<uint64_t>(out, waveEnds);
+    writePod<uint32_t>(out, waves);
+    writePod<uint8_t>(out, waveComplete ? 1 : 0);
+    writePod<uint64_t>(out, archive->count);
+    writePod<uint64_t>(out, archive->refreshes);
+    writePod<uint64_t>(out, archive->rejected);
+
+    std::ostringstream rngStream;
+    rngStream << rng;
+    const std::string rngText = rngStream.str();
+    writeBytes(out, rngText.data(), rngText.size());
+
+    writePod<uint32_t>(out, static_cast<uint32_t>(regionVisits.size()));
+    for (unsigned v : regionVisits) writePod<uint32_t>(out, v);
+
+    writePod<uint32_t>(out, static_cast<uint32_t>(elites.size()));
+    std::unordered_map<const Lineage*, int32_t> eliteIndex;
+    for (size_t i = 0; i < elites.size(); ++i) {
+      const auto& line = *elites[i];
+      eliteIndex[elites[i].get()] = static_cast<int32_t>(i);
+      writePod<int32_t>(out, line.finish.ms);
+      writePod<double>(out, line.finish.continuous);
+      writePod<uint32_t>(out, static_cast<uint32_t>(line.edges.size()));
+      for (const auto& frame : line.edges) {
+        writePod<uint8_t>(out, static_cast<uint8_t>(frame.size()));
+        for (const auto e : frame) writePod<uint8_t>(out, static_cast<uint8_t>(e.action * 2 + e.down));
+      }
+    }
+
+    struct SavedNode {
+      uint32_t parentId;
+      int32_t ticks;
+      const PathBlock* block;
+    };
+    std::unordered_map<const PathBlock*, uint32_t> pathIds;
+    std::vector<SavedNode> nodes;
+    auto intern = [&](const Path& leaf) -> uint32_t {
+      if (!leaf) return 0;
+      auto it = pathIds.find(leaf.get());
+      if (it != pathIds.end()) return it->second;
+      std::vector<const PathBlock*> chain;
+      for (const PathBlock* cur = leaf.get(); cur && !pathIds.count(cur); cur = cur->prefix.get())
+        chain.push_back(cur);
+      for (auto rit = chain.rbegin(); rit != chain.rend(); ++rit) {
+        const PathBlock* cur = *rit;
+        const uint32_t parentId = cur->prefix ? pathIds.at(cur->prefix.get()) : 0;
+        const uint32_t id = static_cast<uint32_t>(nodes.size()) + 1;
+        pathIds.emplace(cur, id);
+        nodes.push_back({parentId, cur->ticks, cur});
+      }
+      return pathIds.at(leaf.get());
+    };
+
+    for (size_t gate = 0; gate < archive->layerCount(); ++gate)
+      for (const auto* cell : archive->at(static_cast<int>(gate))) intern(cell->elite->path);
+    for (const auto& p : pilots) intern(p.entry->path);
+    for (const auto& p : previous) intern(p.entry->path);
+
+    writePod<uint32_t>(out, static_cast<uint32_t>(nodes.size()));
+    for (const auto& node : nodes) {
+      writePod<uint32_t>(out, node.parentId);
+      writePod<int32_t>(out, node.ticks);
+      writeBytes(out, node.block->data.data(), node.block->data.size());
+    }
+
+    for (size_t gate = 0; gate < archive->layerCount(); ++gate) {
+      const auto& layer = archive->at(static_cast<int>(gate));
+      writePod<uint32_t>(out, static_cast<uint32_t>(layer.size()));
+      for (const auto* cell : layer) {
+        for (int b : cell->key.bins) writePod<int32_t>(out, b);
+        writePod<uint32_t>(out, intern(cell->elite->path));
+        writePod<uint32_t>(out, cell->visits);
+        auto succ = cell->successor.lock();
+        int32_t succIdx = -1;
+        if (succ) {
+          auto sit = eliteIndex.find(succ.get());
+          if (sit != eliteIndex.end()) succIdx = sit->second;
+        }
+        writePod<int32_t>(out, succIdx);
+        writePod<uint64_t>(out, cell->elite->state.trace);
+      }
+    }
+
+    auto writePilots = [&](const std::vector<PilotParent>& list) {
+      writePod<uint32_t>(out, static_cast<uint32_t>(list.size()));
+      for (const auto& p : list) {
+        writePod<uint32_t>(out, intern(p.entry->path));
+        writePod<uint64_t>(out, p.entry->state.trace);
+        for (const auto& input : p.plan) {
+          writePod<uint8_t>(out, input.held);
+          writePod<uint8_t>(out, input.taps);
+        }
+        writePod<double>(out, p.score);
+      }
+    };
+    writePilots(pilots);
+    writePilots(previous);
+
+    out.flush();
+    const auto bytes = out.tellp();
+    out.close();
+    if (!out) throw std::runtime_error("failed while writing archive state checkpoint");
+    std::filesystem::rename(tmp, path);
+    lastStateSave = Clock::now();
+    const double saveMs = std::chrono::duration<double, std::milli>(lastStateSave - begin).count();
+    std::cout << "STATE_SAVED " << simulatedTicks() << ' ' << bytes << ' ' << saveMs << ' ' << path.string() << std::endl;
+  }
+
+  void loadState(const std::filesystem::path& path, uint64_t limit) {
+    const auto begin = Clock::now();
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("could not open archive state checkpoint: " + path.string());
+
+    char magic[sizeof(StateMagic)]{};
+    if (!in.read(magic, sizeof(magic)) || std::memcmp(magic, StateMagic, sizeof(StateMagic)) != 0)
+      throw std::runtime_error("invalid archive state checkpoint magic/version");
+
+    const double savedTotal = readPod<double>(in);
+    const int32_t savedLast = readPod<int32_t>(in);
+    const uint64_t savedOriginTrace = readPod<uint64_t>(in);
+    if (savedTotal != total || savedLast != last || savedOriginTrace != origin->state.trace)
+      throw std::runtime_error("archive state checkpoint does not match the current track/kart scene");
+
+    tickBase = readPod<uint64_t>(in);
+    if (limit <= tickBase)
+      throw std::runtime_error("simulation tick budget must be greater than resumed checkpoint ticks");
+    elapsedBase = readPod<double>(in);
+    const uint64_t savedMainTicks = readPod<uint64_t>(in);
+    highGate = readPod<int32_t>(in);
+    coldWindow = readPod<int32_t>(in);
+    resetCount = readPod<int32_t>(in);
+    finest = readPod<int32_t>(in);
+    files = static_cast<size_t>(readPod<uint64_t>(in));
+    attempts = static_cast<size_t>(readPod<uint64_t>(in));
+    accepted = static_cast<size_t>(readPod<uint64_t>(in));
+    prunes = readPod<uint64_t>(in);
+    visits = readPod<uint64_t>(in);
+    cascades = readPod<uint64_t>(in);
+    repeatAt = readPod<uint64_t>(in);
+    waveEnds = readPod<uint64_t>(in);
+    waves = readPod<uint32_t>(in);
+    waveComplete = readPod<uint8_t>(in) != 0;
+    const uint64_t savedArchiveCount = readPod<uint64_t>(in);
+    const uint64_t savedArchiveRefreshes = readPod<uint64_t>(in);
+    const uint64_t savedArchiveRejected = readPod<uint64_t>(in);
+
+    const auto rngBytes = readBytes(in);
+    std::istringstream rngStream(std::string(reinterpret_cast<const char*>(rngBytes.data()), rngBytes.size()));
+    if (!(rngStream >> rng)) throw std::runtime_error("corrupted RNG state in archive state checkpoint");
+
+    const uint32_t regionCount = readPod<uint32_t>(in);
+    regionVisits.resize(regionCount);
+    for (uint32_t i = 0; i < regionCount; ++i) regionVisits[i] = readPod<uint32_t>(in);
+
+    const uint32_t eliteCount = readPod<uint32_t>(in);
+    elites.clear();
+    elites.reserve(eliteCount);
+    Simulator replaySim(main.scene);
+    for (uint32_t i = 0; i < eliteCount; ++i) {
+      const int32_t savedMs = readPod<int32_t>(in);
+      const double savedCont = readPod<double>(in);
+      const uint32_t numTicks = readPod<uint32_t>(in);
+      auto line = std::make_shared<Lineage>();
+      line->edges.resize(numTicks);
+      for (uint32_t t = 0; t < numTicks; ++t) {
+        const uint8_t n = readPod<uint8_t>(in);
+        line->edges[t].reserve(n);
+        for (uint8_t j = 0; j < n; ++j) {
+          const uint8_t b = readPod<uint8_t>(in);
+          line->edges[t].push_back({b >> 1, bool(b & 1)});
+        }
+      }
+      auto s = origin->state;
+      s.bind(replaySim.scene);
+      line->gates.push_back(origin);
+      std::vector<uint8_t> block;
+      for (const auto& row : line->edges) {
+        line->held.push_back(heldKeys(s.fileHeld));
+        line->positions.push_back(s.env.v.body.position);
+        line->progress.push_back(s.progressMetres);
+        replaySim.step<false>(s, row, total);
+        appendFrame(block, row);
+        const int gate = gateOf(s);
+        if (gate < static_cast<int>(line->gates.size())) continue;
+        const auto p = attach(line->gates.back()->path, std::move(block), s.tick);
+        const auto label = std::make_shared<Entry>(Entry{s, p});
+        block.clear();
+        while (gate >= static_cast<int>(line->gates.size())) line->gates.push_back(label);
+      }
+      if (!s.finished() || !s.valid() || s.finish().ms != savedMs || s.finish().continuous != savedCont)
+        throw std::runtime_error("replayed elite in archive state checkpoint diverged");
+      line->finish = s.finish();
+      elites.push_back(std::move(line));
+    }
+
+    const uint32_t nodeCount = readPod<uint32_t>(in);
+    struct LoadNode {
+      uint32_t parentId;
+      int32_t ticks;
+      Path path;
+    };
+    std::vector<LoadNode> nodes(nodeCount + 1);
+    std::vector<uint32_t> depth(nodeCount + 1, 0);
+    uint32_t maxDepth = 0;
+    for (uint32_t id = 1; id <= nodeCount; ++id) {
+      const uint32_t parentId = readPod<uint32_t>(in);
+      if (parentId >= id) throw std::runtime_error("invalid DAG ordering in archive state checkpoint");
+      const int32_t ticks = readPod<int32_t>(in);
+      auto data = readBytes(in);
+      const Path prefix = parentId ? nodes[parentId].path : Path{};
+      nodes[id] = {parentId, ticks, attach(prefix, std::move(data), ticks)};
+      depth[id] = depth[parentId] + 1;
+      maxDepth = std::max(maxDepth, depth[id]);
+    }
+
+    std::vector<std::vector<uint32_t>> levels(maxDepth + 1);
+    for (uint32_t id = 1; id <= nodeCount; ++id) levels[depth[id]].push_back(id);
+
+    std::vector<EntryPtr> entries(nodeCount + 1);
+    entries[0] = origin;
+    for (uint32_t d = 1; d <= maxDepth; ++d) {
+      const auto& level = levels[d];
+      workers.run(level.size(), [&](Simulator& sim, size_t idx) {
+        const uint32_t id = level[idx];
+        const auto& node = nodes[id];
+        Snapshot s = entries[node.parentId]->state;
+        s.bind(sim.scene);
+        const auto& bytes = node.path->data;
+        Edges edges;
+        edges.reserve(16);
+        for (size_t pos = 0; pos < bytes.size();) {
+          const size_t n = bytes[pos++];
+          edges.clear();
+          for (size_t j = 0; j < n; ++j) {
+            const uint8_t b = bytes[pos++];
+            edges.push_back({b >> 1, bool(b & 1)});
+          }
+          sim.step<false>(s, edges, total);
+        }
+        if (s.tick != node.ticks) throw std::runtime_error("replayed PathBlock tick mismatch in archive state");
+        entries[id] = std::make_shared<Entry>(Entry{std::move(s), node.path});
+      });
+    }
+    workers.resetStats();
+
+    for (int gate = 0; gate < last; ++gate) {
+      const uint32_t cellCount = readPod<uint32_t>(in);
+      for (uint32_t i = 0; i < cellCount; ++i) {
+        CellKey key{};
+        for (int b = 0; b < 5; ++b) key.bins[b] = readPod<int32_t>(in);
+        const uint32_t pathId = readPod<uint32_t>(in);
+        const uint32_t cellVisits = readPod<uint32_t>(in);
+        const int32_t succIdx = readPod<int32_t>(in);
+        const uint64_t expectedTrace = readPod<uint64_t>(in);
+        if (pathId > nodeCount || entries[pathId]->state.trace != expectedTrace)
+          throw std::runtime_error("replayed archive cell trace mismatch");
+        std::weak_ptr<const Lineage> succ;
+        if (succIdx >= 0) {
+          if (static_cast<size_t>(succIdx) >= elites.size())
+            throw std::runtime_error("invalid elite successor index in archive state");
+          succ = elites[succIdx];
+        }
+        archive->restore(gate, key, entries[pathId], cellVisits, std::move(succ));
+      }
+    }
+    archive->count = static_cast<size_t>(savedArchiveCount);
+    archive->refreshes = static_cast<size_t>(savedArchiveRefreshes);
+    archive->rejected = static_cast<size_t>(savedArchiveRejected);
+
+    auto readPilots = [&](std::vector<PilotParent>& list) {
+      const uint32_t count = readPod<uint32_t>(in);
+      list.clear();
+      list.reserve(count);
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t pathId = readPod<uint32_t>(in);
+        const uint64_t expectedTrace = readPod<uint64_t>(in);
+        if (pathId > nodeCount || entries[pathId]->state.trace != expectedTrace)
+          throw std::runtime_error("replayed pilot trace mismatch");
+        RawPlan plan{};
+        for (auto& input : plan) {
+          input.held = readPod<uint8_t>(in);
+          input.taps = readPod<uint8_t>(in);
+        }
+        const double score = readPod<double>(in);
+        list.push_back({entries[pathId], plan, score});
+      }
+    };
+    readPilots(pilots);
+    readPilots(previous);
+
+    main.ticks = savedMainTicks;
+    start = Clock::now();
+    lastReport = start;
+    lastStateSave = start;
+    cpuStart = processCpuSeconds();
+
+    const double loadMs = std::chrono::duration<double, std::milli>(start - begin).count();
+    std::cout << "RESUMED " << tickBase << ' ' << elapsedBase << ' ' << archive->active(incumbent())
+              << ' ' << highGate << ' ' << nodeCount << ' ' << loadMs << std::endl;
+    if (!elites.empty()) {
+      const auto& line = *elites.front();
+      const auto filename = std::to_string(++files) + ".edges";
+      save(line.edges, filename);
+      std::cout << "BEST " << line.finish.ms << ' ' << line.edges.size() << ' ' << line.finish.continuous << ' '
+                << filename << " resumed 0 " << line.edges.size() << " 0 0 " << tickBase << ' ' << elapsedBase
+                << std::endl;
+    }
   }
 
   void checkpointReport(uint64_t count) {
@@ -598,7 +1021,7 @@ class Explorer {
               << R"(,"finestTicks":)" << finest << R"(,"nativeVerificationTicks":)" << main.ticks
               << R"(,"furthestGate":)" << highGate << R"(,"evaluations":)" << attempts
               << R"(,"incumbentUpdates":)" << accepted << R"(,"cascades":)" << cascades << R"(,"waves":)" << waves;
-    workers.writeUsage(std::cout, seconds, cpuStart);
+    workers.writeUsage(std::cout, sessionElapsed(), cpuStart);
     if (!elites.empty()) {
       const auto& line = *elites.front();
       const auto filename = "checkpoint-" + std::to_string(count) + ".edges";

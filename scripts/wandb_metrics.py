@@ -36,7 +36,8 @@ PERFORMANCE = {
     "bothDirectionPct": "physics/both_direction_pct",
     "state2Pct": "physics/state_2_pct",
 }
-CONFIG = {"algorithm", "track", "kart", "laps", "threads", "maxTicks", "budgetSeconds", "rngSeed"}
+CONFIG = {"algorithm", "track", "kart", "laps", "threads", "maxTicks", "budgetSeconds", "rngSeed",
+          "saveState", "resumeState"}
 
 
 def scalar_metrics(kind: str, record: dict[str, Any]) -> dict[str, int | float]:

@@ -91,6 +91,12 @@ def parser() -> argparse.ArgumentParser:
             parents.append(parallel)
         mode = commands.add_parser(name, parents=parents, help=help_text)
         mode.add_argument("--max-ticks", type=positive_int, default=budget, help="每个进程的精确拍数预算")
+        mode.add_argument("--save-state", nargs="?", const=Path("archive-state.bin"), default=None, type=Path,
+                          help="保存归档二进制状态检查点（不填路径时默认写入输出目录的 archive-state.bin）")
+        mode.add_argument("--save-state-interval", type=float, default=0.0,
+                          help="定期保存状态检查点的秒数间隔（默认 0，仅在倍增检查点和中断时保存）")
+        if name != "archive-ensemble":
+            mode.add_argument("--resume-state", type=Path, help="从已保存的归档状态检查点断点续跑")
 
     for name, help_text in (
         ("pulse-scratch", "零种子脉冲搜索"),
@@ -152,6 +158,16 @@ def search_command(args: argparse.Namespace, directory: Path, count: int, benchm
             command.extend(("--diverse-dir", str(directory / "diverse")))
     else:
         command.extend(("--max-ticks", str(args.max_ticks)))
+        save_state = getattr(args, "save_state", None)
+        if save_state is not None:
+            target = save_state if save_state.is_absolute() else directory / save_state
+            command.extend(("--save-state", str(target)))
+        save_interval = getattr(args, "save_state_interval", 0.0)
+        if save_interval:
+            command.extend(("--save-state-interval", str(save_interval)))
+        resume_state = getattr(args, "resume_state", None)
+        if resume_state is not None:
+            command.extend(("--resume-state", str(resume_state.resolve())))
     if benchmark:
         command.append("--allow-no-finish")
     actual_seed = getattr(args, "rng_seed", None) if seed is None else seed

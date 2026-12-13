@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -444,6 +445,7 @@ def run(args):
         raise ValueError("原有 kart-native-env --replay 使用 0 号起步位，搜索输出也使用这个起步位。")
     search_event("configuration", dict(algorithm=args.algorithm, track=race.track, kart=race.kart, laps=race.laps,
                                        threads=args.threads, maxTicks=args.max_ticks, rngSeed=args.rng_seed,
+                                       saveState=bool(args.save_state), resumeState=bool(args.resume_state),
                                        budgetSeconds=None if archive else args.budget_seconds))
     search = native_engine.binary(build=True, search=True)
     native = native_engine.binary()
@@ -488,6 +490,12 @@ def run(args):
             command_line.extend(("--algorithm", "archive-scale", "--max-ticks", str(args.max_ticks)))
             if args.allow_no_finish:
                 command_line.append("--allow-no-finish")
+            if args.save_state:
+                command_line.extend(("--save-state", str(args.save_state)))
+            if args.save_state_interval:
+                command_line.extend(("--save-state-interval", str(args.save_state_interval)))
+            if args.resume_state:
+                command_line.extend(("--resume-state", str(args.resume_state)))
         if args.diverse_dir:
             command_line.append("--diverse")
         if args.rng_seed is not None:
@@ -499,9 +507,15 @@ def run(args):
             metrics.update(algorithm="archive-scale", budgetSeconds=None, maxTicks=args.max_ticks, checkpoints=[])
         round_info = {}
         no_finish_ticks = None
+        interrupted_ticks = None
         native_usage = {}
         loss = {}
         diverse_hashes = set()
+        previous_sigterm = None
+        if args.save_state and hasattr(signal, "SIGTERM"):
+            def _handle_sigterm(signum, frame):
+                raise KeyboardInterrupt()
+            previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
         with subprocess.Popen(command_line, cwd=CLIENT, stdout=subprocess.PIPE, encoding="utf-8",
                               creationflags=fingering_sim.QUIET) as process:
             try:
@@ -561,6 +575,31 @@ def run(args):
                         search_event("progress", dict(simulatedTicks=int(total), activeCells=int(cells),
                                                       furthestGate=int(gate), elapsedSeconds=float(elapsed)))
                         print(line.rstrip(), flush=True)
+                        continue
+                    if tag == "RESUMED":
+                        r_ticks, r_elapsed, r_cells, r_gate, r_nodes, r_ms = fields
+                        r_ticks = int(r_ticks)
+                        checkpoints = tuple(t for t in checkpoints if t > r_ticks)
+                        metrics["resumedFrom"] = dict(
+                            path=str(args.resume_state), simulatedTicks=r_ticks,
+                            elapsedSeconds=float(r_elapsed), activeCells=int(r_cells),
+                            furthestGate=int(r_gate), dagNodes=int(r_nodes), loadMs=float(r_ms),
+                        )
+                        print(f"已从检查点恢复：{r_ticks:,} 拍，{int(r_cells):,} 活跃格，"
+                              f"DAG {int(r_nodes):,} 节点，重建耗时 {float(r_ms):.1f} ms", flush=True)
+                        continue
+                    if tag == "STATE_SAVED":
+                        s_ticks, s_bytes, s_ms, *s_path = fields
+                        metrics["lastStateCheckpoint"] = dict(
+                            simulatedTicks=int(s_ticks), bytes=int(s_bytes),
+                            saveMs=float(s_ms), path=" ".join(s_path),
+                        )
+                        print(f"状态检查点已保存：{int(s_ticks):,} 拍，{int(s_bytes) / 1048576:.2f} MB，"
+                              f"耗时 {float(s_ms):.1f} ms", flush=True)
+                        continue
+                    if tag == "INTERRUPTED":
+                        interrupted_ticks = int(fields[0])
+                        print(f"收到中断信号，已在 {interrupted_ticks:,} 拍安全保存状态检查点。", flush=True)
                         continue
                     if tag == "SEARCH_USAGE":
                         native_usage = json.loads(line.split(maxsplit=1)[1])
@@ -647,8 +686,24 @@ def run(args):
                         print(line.rstrip(), flush=True)
             except BaseException:
                 if process.poll() is None:
-                    process.kill()
+                    if args.save_state:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=15)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                    else:
+                        process.kill()
                 raise
+            finally:
+                if previous_sigterm is not None:
+                    signal.signal(signal.SIGTERM, previous_sigterm)
+        if interrupted_ticks is not None:
+            metrics["status"] = "interrupted_with_checkpoint"
+            metrics["interruptedTicks"] = interrupted_ticks
+            if args.metrics:
+                write_atomic(args.metrics, metrics)
+            return
         if process.returncode:
             raise RuntimeError("原生搜索未正常结束。")
         if archive:
@@ -709,6 +764,12 @@ def main(argv=None):
     parser.add_argument("--start-slot", type=int, choices=(0,))
     parser.add_argument("--algorithm", choices=("pulse", "archive-scale"), default="pulse")
     parser.add_argument("--max-ticks", type=int, help="archive-scale 的精确搜索物理拍数")
+    parser.add_argument("--save-state", type=lambda name: Path(name).resolve(),
+                        help="保存 archive-scale 完整二进制状态检查点（供断点续跑）")
+    parser.add_argument("--save-state-interval", type=float, default=0.0,
+                        help="定期保存状态检查点的间隔秒数（0 表示仅在倍增检查点和中断时保存）")
+    parser.add_argument("--resume-state", type=lambda name: Path(name).resolve(),
+                        help="从已保存的 archive-scale 状态检查点断点续跑")
     parser.add_argument("--allow-no-finish", action="store_true", help="仅吞吐测试可在无完赛的情况下交付精确预算指标")
     parser.add_argument("--prepare-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--rng-seed", type=int, help="仅控制搜索随机数，不读取种子指法")
@@ -721,8 +782,12 @@ def main(argv=None):
     if args.algorithm == "archive-scale":
         if not args.from_scratch or args.diverse_dir or not args.max_ticks or not 0 < args.max_ticks < 2**64:
             parser.error("archive-scale 需要 --from-scratch 和正整数 --max-ticks，不能同时指定 --diverse-dir。")
-    elif args.max_ticks is not None or args.allow_no_finish:
-        parser.error("--max-ticks 和 --allow-no-finish 仅用于 archive-scale。")
+        if not math.isfinite(args.save_state_interval) or not 0 <= args.save_state_interval <= 86400:
+            parser.error("--save-state-interval 应为 0–86400 秒。")
+        if args.resume_state is not None and not args.resume_state.is_file():
+            parser.error(f"找不到状态检查点文件：{args.resume_state}")
+    elif args.max_ticks is not None or args.allow_no_finish or args.save_state or args.resume_state or args.save_state_interval:
+        parser.error("--max-ticks、--allow-no-finish 及状态检查点参数仅用于 archive-scale。")
     if not math.isfinite(args.budget_seconds) or not 0 < args.budget_seconds <= 86400 or not 1 <= args.threads <= 256:
         parser.error("搜索预算应为 0–86400 秒之间的正数，线程数应为 1–256。")
     if args.rng_seed is not None and not 0 <= args.rng_seed < 2**32:

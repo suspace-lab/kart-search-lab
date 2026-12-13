@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -25,6 +27,7 @@
 #include <stdexcept>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 
 #ifdef _WIN32
@@ -408,6 +411,12 @@ class Workers {
     uint64_t result = 0;
     for (const auto& sim : engines) result += sim->ticks;
     return result;
+  }
+
+  void resetStats() {
+    for (auto& sim : engines) sim->ticks = 0;
+    batches = 0;
+    dispatchSeconds = 0;
   }
 
   // Called after a batch has finished, so the coordinator can read the
@@ -2185,6 +2194,9 @@ class Search {
     }
   }
 };
+volatile std::sig_atomic_t gArchiveStopSignal = 0;
+void archiveSignalHandler(int) { gArchiveStopSignal = 1; }
+
 #include "search_archive.h"
 
 }  // namespace
@@ -2216,6 +2228,8 @@ int main(int argc, char** argv) {
     bool diverse = false, requireFinish = false, telemetryOnly = false, archiveScale = false, allowNoFinish = false;
     uint64_t maxTicks = 0;
     std::optional<uint32_t> rngSeed;
+    std::filesystem::path saveStatePath, resumeStatePath;
+    double saveStateInterval = 0;
     for (int i = 6; i < argc; ++i) {
       const std::string option = argv[i];
       if (option == "--algorithm" && !archiveScale && i + 1 < argc && std::string(argv[i + 1]) == "archive-scale") {
@@ -2234,6 +2248,16 @@ int main(int argc, char** argv) {
         const auto value = std::stoull(amount);
         if (value > std::numeric_limits<uint32_t>::max()) throw std::runtime_error("invalid random number seed");
         rngSeed = static_cast<uint32_t>(value);
+      } else if (option == "--save-state" && saveStatePath.empty() && i + 1 < argc) {
+        saveStatePath = argv[++i];
+        if (saveStatePath.empty()) throw std::runtime_error("invalid --save-state path");
+      } else if (option == "--resume-state" && resumeStatePath.empty() && i + 1 < argc) {
+        resumeStatePath = argv[++i];
+        if (resumeStatePath.empty()) throw std::runtime_error("invalid --resume-state path");
+      } else if (option == "--save-state-interval" && saveStateInterval == 0 && i + 1 < argc) {
+        saveStateInterval = std::stod(argv[++i]);
+        if (!std::isfinite(saveStateInterval) || saveStateInterval < 0 || saveStateInterval > 86400)
+          throw std::runtime_error("invalid --save-state-interval");
       } else if (option == "--allow-no-finish" && !allowNoFinish) allowNoFinish = true;
       else if (option == "--diverse" && !diverse) diverse = true;
       else if (option == "--telemetry-only" && !telemetryOnly && std::string(argv[2]) != "--from-scratch")
@@ -2242,8 +2266,8 @@ int main(int argc, char** argv) {
         requireFinish = true;
       else throw std::runtime_error("invalid or repeated search option");
     }
-    if (allowNoFinish && !archiveScale)
-      throw std::runtime_error("--allow-no-finish requires archive-scale");
+    if ((allowNoFinish || !saveStatePath.empty() || !resumeStatePath.empty() || saveStateInterval > 0) && !archiveScale)
+      throw std::runtime_error("archive state options require archive-scale");
     if (archiveScale != (maxTicks != 0) || (archiveScale &&
         (std::string(argv[2]) != "--from-scratch" || diverse || telemetryOnly || requireFinish)))
       throw std::runtime_error("archive-scale requires --from-scratch and --max-ticks");
@@ -2270,9 +2294,13 @@ int main(int argc, char** argv) {
       seed = readTimeline(input);
     }
     std::filesystem::create_directories(argv[3]);
-    if (archiveScale) archive_scale::Explorer(scene, threads, argv[3], rngSeed.value_or(0xd8c51349u))
-        .run(maxTicks, allowNoFinish);
-    else Search(scene, threads, seconds, argv[3], diverse, rngSeed.value_or(0x8ad33d7u)).run(seed, telemetryOnly);
+    if (archiveScale) {
+      gArchiveStopSignal = 0;
+      archive_scale::Explorer explorer(scene, threads, argv[3], rngSeed.value_or(0xd8c51349u),
+                                       saveStatePath, resumeStatePath, saveStateInterval);
+      explorer.run(maxTicks, allowNoFinish);
+      if (explorer.wasInterrupted()) return 130;
+    } else Search(scene, threads, seconds, argv[3], diverse, rngSeed.value_or(0x8ad33d7u)).run(seed, telemetryOnly);
   } catch (const std::exception& error) {
     std::cerr << "kart-native-search: " << error.what() << '\n';
     return 1;
