@@ -19,18 +19,67 @@ git -C upstream/kartsim lfs pull --include='mirror/p3553/*,mirror/__p3553/*'
 
 零种子不需要指法文件。可选的种子轨迹、原版资源与生成数据由各自的来源提供。测试使用已固定在 submodule 中的上游测试样本。
 
-## 搜索
+## 从云主机启动实验
+
+资源已经通过 submodule 的 Git LFS 准备好时，可以省略 `--resources`。下面以已有的游戏资源镜像为例。四种搜索默认使用当前任务可用的 CPU 数。零种子赛道配置默认是 `village_R01`、光明骑士 `1587`、两圈。
 
 ```sh
-python3 scripts/run_search.py --resources /path/to/resource-mirror -- \
+RESOURCES=/path/to/resource-mirror
+
+scripts/archive-smoke.sh --resources "$RESOURCES"
+scripts/archive-scale.sh --resources "$RESOURCES" --threads 10 --out-dir runs/scale-640m
+scripts/pulse-scratch.sh --resources "$RESOURCES" --budget-seconds 240
+scripts/pulse-seeded.sh --resources "$RESOURCES" --budget-seconds 240 --seed /path/to/slow-seed.json
+
+scripts/bench-cpu.sh --resources "$RESOURCES" --workers 1,2,4,8,10 --repeat 3
+scripts/compare.sh --resources "$RESOURCES" runs/scale-640m/best.json /path/to/reference.json
+```
+
+| 启动脚本 | 默认预算与产物 |
+| --- | --- |
+| `archive-smoke.sh` | 从零运行 1,000 万拍，验证环境和首个归档检查点 |
+| `archive-scale.sh` | 从零连续运行 6.4 亿拍，在 10M、20M、40M、80M、160M、320M、640M 拍记录检查点。已有完赛时同时导出经过核验的当时最佳指法 |
+| `pulse-scratch.sh` | 从零运行脉冲搜索，默认 240 秒 |
+| `pulse-seeded.sh` | 从 `--seed` 提供的标准指法分叉自由重搜，默认 240 秒。赛道、车和圈数从种子读取，显式配置须与种子一致 |
+| `bench-cpu.sh` | 按线程数逐个运行固定拍数，默认每次 300 万拍。输出 `cpu.csv`、`cpu-config.json` 与每次运行的日志和指标 |
+| `compare.sh` | 双引擎重放两份已完赛指法，生成带 3D 路程、真实均速、加速状态和 10 个赛段差值的 `comparison.json` |
+
+搜索产物包括 `best.json` 和 `metrics.json`，归档检查点的指法写成 `best-<ticks>.json`。启动器默认在 `runs/<实验名>/` 下新建独立目录。用 `--out-dir` 指定输出时，请给一个空目录。归档模式使用 `--max-ticks` 覆盖预算，脉冲模式使用 `--budget-seconds`。零种子可用 `--track`、`--kart`、`--laps` 改配置。各启动器的 `--help` 列出全部选项，Windows 或不具备 POSIX shell 时可用 `python scripts/experiments.py <脚本名去掉 .sh> --help`。已有同版本客户端 Node 依赖时可用 `--node-modules` 复用。
+
+归档模式的模拟拍数预算只计搜索工作线程推进的物理拍，双引擎重放属于独立的验收开销。正常搜索需要交付无救援、通过双引擎验证的完赛指法。只有 CPU 基准允许在未完赛时交付精确拍数和吞吐数据，届时 `race_ms` 为空。严格剪枝使用经过时间下界，离散三维测地距离用于排序。
+
+## 多核使用与吞吐测量
+
+每个原生工作线程持有自己的模拟器和场景副本，按批领取模拟任务。协调线程负责生成候选、归档更新、排序和检查点。本地双引擎验收也包含串行工作，因此加核收益取决于每批候选规模、运行阶段和主机负载。
+
+启动器默认使用 `--threads auto`，取进程可用 CPU 数、CPU 亲和性、Linux cgroup CPU 配额和 `SLURM_CPUS_PER_TASK` 中有效的最小限制，分数配额向上取整，最多 256 个工作线程。Kubernetes/Docker 容器内可沿用自动设置。固定做 10 线程对比时用 `--threads 10`，运行多份实验时可分别限制线程数。 [Python CPU affinity](https://docs.python.org/3/library/os.html#os.process_cpu_count) · [Linux cgroup v2 CPU controller](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu)
+
+CPU 基准缺省测试不超过自动探测值的 1、2、4、8 等次幂和可用上限，也可以用 `--workers 1,2,4,8,10` 固定测试组。比较吞吐时主要看 `ticks_per_second`（精确搜索拍数除以原生搜索墙钟时间）和 `native_avg_cpu_cores`（原生进程累计 CPU 秒除以原生墙钟秒）。`worker_busy_count` 和每线程最少、最多拍数反映任务分布，原始分布在各次运行的 `metrics.json`。如果关心首次构建、场景准备和验收的成本，再看 `end_to_end_seconds`。
+
+### 本地基准样例
+
+10 核混合架构 macOS 主机上的一次零种子测试。每组为同一赛道、同一车辆和 300 万拍，主机同时有其他负载。
+
+| 工作线程 | 原生用时（秒） | 吞吐（拍/秒） | 平均占用核数 |
+| ---: | ---: | ---: | ---: |
+| 1 | 45.55 | 65,866 | 0.59 |
+| 2 | 18.78 | 159,759 | 1.42 |
+| 4 | 8.58 | 349,575 | 3.08 |
+| 8 | 6.02 | 498,602 | 4.36 |
+| 10 | 6.64 | 452,044 | 3.93 |
+
+该样例覆盖冷启动波前。换到云主机后，可在实际容器配额下用 `--repeat 3` 复测，再提高 `--max-ticks` 验证归档建立后的吞吐。
+
+## 直接调用底层入口
+
+需要自定义参数时，资源和 W&B 配置放在 `--` 前，原生搜索参数放在其后。直接调用时建议显式设置 `--threads`。
+
+```sh
+python3 scripts/run_search.py --resources "$RESOURCES" -- \
   --algorithm archive-scale --from-scratch --track village_R01 --kart 1587 \
   --threads 10 --max-ticks 640000000 \
   --out runs/archive/best.json --metrics runs/archive/metrics.json
 ```
-
-先验证环境时可用 `--max-ticks 10000000`。完整预算会连续搜索，在 10M、20M、40M、80M、160M、320M、640M 拍导出已核验的 `best-<ticks>.json`。指法、逐档统计和最终最佳保留在指定输出目录。严格剪枝使用经过时间下界，离散三维测地距离用于排序。
-
-需要显式种子分叉时，选择 `--algorithm pulse --seed /path/to/standard-fingering.json` 并用 `--budget-seconds`。地面条件、车型和格式由种子配置核对。
 
 ## Weights & Biases
 
@@ -42,6 +91,6 @@ python -m pip install -r requirements-wandb.txt
 
 将新的 `WANDB_API_KEY` 保存在云主机的 Secret Manager 或密码管理器，由运行任务在启动时注入。交互式主机也可以用 `wandb login` 的登录提示。可用 `WANDB_ENTITY` 和 `WANDB_PROJECT` 选择归属，项目默认名为 `kart-search-lab`。在 GitHub Actions 中运行时可用 Actions secret `WANDB_API_KEY`。密钥无需进入 Git 提交、搜索参数或日志。
 
-在 `--` 之前加 `--wandb online` 启用上传。使用 `--wandb offline` 时在本机保存 W&B run，稍后可运行 `wandb sync <offline-run-directory>`。默认通过 `--wandb off` 执行本地搜索。
+在搜索启动脚本上加 `--wandb online` 启用上传。直接调用 `run_search.py` 时把该选项放在 `--` 前。使用 `--wandb offline` 时在本机保存 W&B run，稍后可运行 `wandb sync <offline-run-directory>`。默认以 `--wandb off` 执行本地搜索。
 
-W&B 使用模拟拍数作为横轴，记录吞吐进度、历史最佳及经过双引擎验证的检查点。指标来自搜索器，包括活跃归档格、剪枝、动作粒度、圈速、3D 距离、加速和碰墙。W&B 进程只接收允许的标量指标，核验指法和完整 JSON 仍写在本机；构建、模拟和重放子进程的环境不含 W&B 密钥。
+W&B 使用模拟拍数作为横轴，记录吞吐进度、历史最佳及经过双引擎验证的检查点。指标来自搜索器，包括活跃归档格、剪枝、动作粒度、圈速、3D 距离、加速、碰墙，以及启用的工作线程数、原生吞吐和平均 CPU 核数。W&B 进程只接收允许的标量指标，核验指法和完整 JSON 仍写在本机；构建、模拟和重放子进程的环境不含 W&B 密钥。

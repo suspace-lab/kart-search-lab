@@ -249,7 +249,7 @@ class Explorer {
   Explorer(const Scene& scene, int threads, std::filesystem::path directory)
       : main(scene), workers(scene, threads), directory(std::move(directory)), start(Clock::now()) {}
 
-  void run(uint64_t limit) {
+  void run(uint64_t limit, bool allowNoFinish) {
     std::cout << std::setprecision(17);
     auto state = main.start();
     total = remaining(state.env);
@@ -274,7 +274,11 @@ class Explorer {
       if (checkpoint == limit) break;
       checkpoint = checkpoint > limit / 2 ? limit : checkpoint * 2;
     }
-    if (elites.empty()) throw std::runtime_error("archive found no rescue-free finish within its simulation budget");
+    if (elites.empty()) {
+      if (!allowNoFinish) throw std::runtime_error("archive found no rescue-free finish within its simulation budget");
+      std::cout << "ARCHIVE_NO_FINISH " << limit << std::endl;
+      return;
+    }
     const auto& best = elites.front()->finish;
     std::cout << "FINAL " << best.ms << ' ' << elites.front()->edges.size() << ' ' << best.continuous << std::endl;
   }
@@ -284,6 +288,7 @@ class Explorer {
   Workers workers;
   std::filesystem::path directory;
   Clock::time_point start, lastReport = start;
+  const std::optional<double> cpuStart = processCpuSeconds();
   std::mt19937 rng{0xd8c51349};
   Geodesic geometry;
   std::unique_ptr<Layers> archive;
@@ -585,13 +590,15 @@ class Explorer {
   }
 
   void checkpointReport(uint64_t count) {
-    std::cout << R"(CHECKPOINT {"simulatedTicks":)" << count << R"(,"elapsedSeconds":)" << elapsed()
+    const double seconds = elapsed();
+    std::cout << R"(CHECKPOINT {"simulatedTicks":)" << count << R"(,"elapsedSeconds":)" << seconds
               << R"(,"activeCells":)" << archive->active(incumbent()) << R"(,"storedCells":)" << archive->count
               << R"(,"timeBoundPrunes":)" << prunes
               << R"(,"cellRefreshes":)" << archive->refreshes << R"(,"capacityRejects":)" << archive->rejected
               << R"(,"finestTicks":)" << finest << R"(,"nativeVerificationTicks":)" << main.ticks
               << R"(,"furthestGate":)" << highGate << R"(,"evaluations":)" << attempts
               << R"(,"incumbentUpdates":)" << accepted << R"(,"cascades":)" << cascades << R"(,"waves":)" << waves;
+    workers.writeUsage(std::cout, seconds, cpuStart);
     if (!elites.empty()) {
       const auto& line = *elites.front();
       const auto filename = "checkpoint-" + std::to_string(count) + ".edges";

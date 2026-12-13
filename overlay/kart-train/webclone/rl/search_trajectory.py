@@ -484,6 +484,8 @@ def run(args):
                         scratch, str(args.budget_seconds), str(args.threads)]
         if archive:
             command_line.extend(("--algorithm", "archive-scale", "--max-ticks", str(args.max_ticks)))
+            if args.allow_no_finish:
+                command_line.append("--allow-no-finish")
         if args.diverse_dir:
             command_line.append("--diverse")
         metrics = {"seed": str(source) if source else None, "seedInputHash": original_hash,
@@ -492,6 +494,8 @@ def run(args):
         if archive:
             metrics.update(algorithm="archive-scale", budgetSeconds=None, maxTicks=args.max_ticks, checkpoints=[])
         round_info = {}
+        no_finish_ticks = None
+        native_usage = {}
         loss = {}
         diverse_hashes = set()
         with subprocess.Popen(command_line, cwd=CLIENT, stdout=subprocess.PIPE, encoding="utf-8",
@@ -553,6 +557,12 @@ def run(args):
                         search_event("progress", dict(simulatedTicks=int(total), activeCells=int(cells),
                                                       furthestGate=int(gate), elapsedSeconds=float(elapsed)))
                         print(line.rstrip(), flush=True)
+                        continue
+                    if tag == "SEARCH_USAGE":
+                        native_usage = json.loads(line.split(maxsplit=1)[1])
+                        continue
+                    if tag == "ARCHIVE_NO_FINISH":
+                        no_finish_ticks = int(fields[0])
                         continue
                     if tag == "GEODESIC":
                         geometry = json.loads(line.split(maxsplit=1)[1])
@@ -635,14 +645,30 @@ def run(args):
                 if process.poll() is None:
                     process.kill()
                 raise
-        if process.returncode or best is None or best != final:
-            raise RuntimeError("搜索结束时缺少已验证的完赛结果。")
+        if process.returncode:
+            raise RuntimeError("原生搜索未正常结束。")
         if archive:
-            if len(metrics["checkpoints"]) != len(checkpoints) or "path" not in metrics["checkpoints"][-1]:
+            if len(metrics["checkpoints"]) != len(checkpoints):
                 raise RuntimeError("搜索缺少最终算力检查点。")
-            metrics["optimized"] = metrics["checkpoints"][-1]
-            metrics["search"] = dict(ticks=checkpoints[-1],
-                                     elapsedSeconds=metrics["optimized"]["elapsedSeconds"])
+            last_checkpoint = metrics["checkpoints"][-1]
+            metrics["search"] = dict(ticks=checkpoints[-1], elapsedSeconds=last_checkpoint["elapsedSeconds"])
+            metrics["nativeUsage"] = {key: last_checkpoint[key] for key in (
+                "workerThreads", "workerBatches", "workerDispatchSeconds", "nativeTicksPerSecond",
+                "workerTicks", "nativeCpuSeconds", "nativeAvgCpuCores",
+            ) if key in last_checkpoint}
+            if args.allow_no_finish and best is None and no_finish_ticks == checkpoints[-1] and "path" not in last_checkpoint:
+                metrics["status"] = "budget_complete_without_finish"
+                if args.metrics:
+                    write_atomic(args.metrics, metrics)
+                print(f"吞吐测试完成 {no_finish_ticks:,} 拍，没有完赛指法。", flush=True)
+                return
+            if "path" not in last_checkpoint:
+                raise RuntimeError("搜索缺少已经验证的最终算力检查点。")
+            metrics["optimized"] = last_checkpoint
+        if best is None or best != final:
+            raise RuntimeError("搜索结束时缺少已验证的完赛结果。")
+        if native_usage:
+            metrics["nativeUsage"] = native_usage
         result = json.loads(args.out.read_text("utf-8"))
         standard = fingering.standard_problems(result)
         if standard:
@@ -658,7 +684,7 @@ def run(args):
                                        assistedTaps=native_result.taps, standardErrors=0)
         if args.metrics:
             write_atomic(args.metrics, metrics)
-        search_event("final", {**metrics.get("optimized", {}),
+        search_event("final", {**metrics.get("optimized", {}), **metrics.get("nativeUsage", {}),
                                "simulatedTicks": metrics["search"]["ticks"],
                                "elapsedSeconds": metrics["search"]["elapsedSeconds"]})
         print(f"最佳 input_hash {metrics['optimizedInputHash']}", flush=True)
@@ -679,6 +705,7 @@ def main(argv=None):
     parser.add_argument("--start-slot", type=int, choices=(0,))
     parser.add_argument("--algorithm", choices=("pulse", "archive-scale"), default="pulse")
     parser.add_argument("--max-ticks", type=int, help="archive-scale 的精确搜索物理拍数")
+    parser.add_argument("--allow-no-finish", action="store_true", help="仅吞吐测试可在无完赛的情况下交付精确预算指标")
     parser.add_argument("--budget-seconds", type=float, default=120)
     parser.add_argument("--threads", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--out", type=lambda name: Path(name).resolve(), default=config.LOCAL / "search-best.json")
@@ -688,8 +715,8 @@ def main(argv=None):
     if args.algorithm == "archive-scale":
         if not args.from_scratch or args.diverse_dir or not args.max_ticks or not 0 < args.max_ticks < 2**64:
             parser.error("archive-scale 需要 --from-scratch 和正整数 --max-ticks，不能同时指定 --diverse-dir。")
-    elif args.max_ticks is not None:
-        parser.error("--max-ticks 仅用于 archive-scale。")
+    elif args.max_ticks is not None or args.allow_no_finish:
+        parser.error("--max-ticks 和 --allow-no-finish 仅用于 archive-scale。")
     if not math.isfinite(args.budget_seconds) or not 0 < args.budget_seconds <= 86400 or not 1 <= args.threads <= 256:
         parser.error("搜索预算应为 0–86400 秒之间的正数，线程数应为 1–256。")
     if args.track is not None and not fingering.TRACK.fullmatch(args.track):

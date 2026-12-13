@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -25,6 +26,13 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace kart {
 thread_local SearchTickProbe* searchTickProbe = nullptr;
@@ -349,6 +357,23 @@ struct Simulator {
   }
 };
 
+std::optional<double> processCpuSeconds() {
+#ifdef _WIN32
+  FILETIME created, exited, kernel, user;
+  if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return std::nullopt;
+  ULARGE_INTEGER systemTicks{}, userTicks{};
+  systemTicks.LowPart = kernel.dwLowDateTime;
+  systemTicks.HighPart = kernel.dwHighDateTime;
+  userTicks.LowPart = user.dwLowDateTime;
+  userTicks.HighPart = user.dwHighDateTime;
+  return (systemTicks.QuadPart + userTicks.QuadPart) / 10000000.;
+#else
+  const auto value = std::clock();
+  if (value == static_cast<std::clock_t>(-1)) return std::nullopt;
+  return static_cast<double>(value) / CLOCKS_PER_SEC;
+#endif
+}
+
 class Workers {
  public:
   Workers(const Scene& source, int count) {
@@ -363,6 +388,8 @@ class Workers {
   ~Workers() { shutdown(); }
 
   void run(size_t size, std::function<void(Simulator&, size_t)> job) {
+    if (!size) return;
+    const auto started = Clock::now();
     std::unique_lock<std::mutex> lock(mutex);
     task = std::move(job);
     limit = size;
@@ -372,6 +399,8 @@ class Workers {
     ++generation;
     ready.notify_all();
     complete.wait(lock, [this] { return pending == 0; });
+    dispatchSeconds += std::chrono::duration<double>(Clock::now() - started).count();
+    ++batches;
     if (failure) std::rethrow_exception(failure);
   }
 
@@ -379,6 +408,25 @@ class Workers {
     uint64_t result = 0;
     for (const auto& sim : engines) result += sim->ticks;
     return result;
+  }
+
+  // Called after a batch has finished, so the coordinator can read the
+  // per-worker counters without atomics in the physics loop.
+  void writeUsage(std::ostream& out, double elapsed, std::optional<double> cpuStart) const {
+    out << R"(,"workerThreads":)" << threads.size() << R"(,"workerBatches":)" << batches
+        << R"(,"workerDispatchSeconds":)" << dispatchSeconds
+        << R"(,"nativeTicksPerSecond":)" << ticks() / std::max(elapsed, .001)
+        << R"(,"workerTicks":[)";
+    for (size_t i = 0; i < engines.size(); ++i) {
+      if (i) out << ',';
+      out << engines[i]->ticks;
+    }
+    out << ']';
+    const auto cpuEnd = processCpuSeconds();
+    if (cpuStart && cpuEnd && *cpuEnd >= *cpuStart) {
+      const double cpu = *cpuEnd - *cpuStart;
+      out << R"(,"nativeCpuSeconds":)" << cpu << R"(,"nativeAvgCpuCores":)" << cpu / std::max(elapsed, .001);
+    }
   }
 
  private:
@@ -389,7 +437,8 @@ class Workers {
   std::function<void(Simulator&, size_t)> task;
   std::exception_ptr failure;
   std::atomic<size_t> next{0};
-  size_t limit = 0, pending = 0, generation = 0;
+  size_t limit = 0, pending = 0, generation = 0, batches = 0;
+  double dispatchSeconds = 0;
   bool stop = false;
 
   void shutdown() {
@@ -1368,6 +1417,10 @@ class Search {
     if (best.edges.empty()) throw std::runtime_error("forward search found no rescue-free finish within the budget");
     if (diverse) publishArchive();
     report("final", best.end().progressMetres, true);
+    const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+    std::cout << R"(SEARCH_USAGE {"simulatedTicks":)" << workers.ticks() << R"(,"elapsedSeconds":)" << elapsed;
+    workers.writeUsage(std::cout, elapsed, cpuStart);
+    std::cout << '}' << std::endl;
     telemetry("optimized", best);
     const auto finish = best.end().finish();
     std::cout << "FINAL " << finish.ms << ' ' << best.edges.size() << ' ' << finish.continuous << std::endl;
@@ -1379,6 +1432,7 @@ class Search {
   std::filesystem::path output;
   bool diverse;
   Clock::time_point start, deadline, lastReport = start;
+  const std::optional<double> cpuStart = processCpuSeconds();
   uint64_t lastTicks = 0, candidates = 0, throughGate = 0, evaluatedFinishes = 0, seedInput = 0;
   int lookaheadDecisions = 0, hotCandidates = 0;
   unsigned serial = 0;
@@ -2157,7 +2211,7 @@ int main(int argc, char** argv) {
       throw std::runtime_error("usage: kart-native-search SCENE.kns SEED.edges|--from-scratch WORK-DIR SECONDS THREADS [--diverse]");
     const double seconds = std::stod(argv[4]);
     const int threads = std::stoi(argv[5]);
-    bool diverse = false, requireFinish = false, telemetryOnly = false, archiveScale = false;
+    bool diverse = false, requireFinish = false, telemetryOnly = false, archiveScale = false, allowNoFinish = false;
     uint64_t maxTicks = 0;
     for (int i = 6; i < argc; ++i) {
       const std::string option = argv[i];
@@ -2170,13 +2224,16 @@ int main(int argc, char** argv) {
           throw std::runtime_error("invalid simulation tick budget");
         maxTicks = std::stoull(amount);
         if (!maxTicks) throw std::runtime_error("simulation tick budget must be positive");
-      } else if (option == "--diverse" && !diverse) diverse = true;
+      } else if (option == "--allow-no-finish" && !allowNoFinish) allowNoFinish = true;
+      else if (option == "--diverse" && !diverse) diverse = true;
       else if (option == "--telemetry-only" && !telemetryOnly && std::string(argv[2]) != "--from-scratch")
         telemetryOnly = true;
       else if (option == "--require-finish" && !requireFinish && std::string(argv[2]) != "--from-scratch")
         requireFinish = true;
       else throw std::runtime_error("invalid or repeated search option");
     }
+    if (allowNoFinish && !archiveScale)
+      throw std::runtime_error("--allow-no-finish requires archive-scale");
     if (archiveScale != (maxTicks != 0) || (archiveScale &&
         (std::string(argv[2]) != "--from-scratch" || diverse || telemetryOnly || requireFinish)))
       throw std::runtime_error("archive-scale requires --from-scratch and --max-ticks");
@@ -2203,7 +2260,7 @@ int main(int argc, char** argv) {
       seed = readTimeline(input);
     }
     std::filesystem::create_directories(argv[3]);
-    if (archiveScale) archive_scale::Explorer(scene, threads, argv[3]).run(maxTicks);
+    if (archiveScale) archive_scale::Explorer(scene, threads, argv[3]).run(maxTicks, allowNoFinish);
     else Search(scene, threads, seconds, argv[3], diverse).run(seed, telemetryOnly);
   } catch (const std::exception& error) {
     std::cerr << "kart-native-search: " << error.what() << '\n';

@@ -28,6 +28,11 @@ def child_environment() -> dict[str, str]:
             if not key.startswith("WANDB_") and key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
 
 
+def engine_environment(stage: Path) -> dict[str, str]:
+    return {**child_environment(), "KART_NATIVE_DIR": str(stage / "kart-native"),
+            "KART_RESOURCE_ROOT": str(stage / "kart-train")}
+
+
 def configure(upstream: Path, resources: Path, node_modules: Path | None) -> tuple[Path, str]:
     entry = subprocess.check_output(
         ["git", "ls-files", "--stage", "--", "upstream/kartsim"], cwd=ROOT, text=True
@@ -114,8 +119,7 @@ def main() -> int:
             options.node_modules.resolve() if options.node_modules else None,
         )
         search = stage / "kart-train/webclone/rl/search_trajectory.py"
-        env = {**child_environment(), "KART_NATIVE_DIR": str(stage / "kart-native"),
-               "KART_RESOURCE_ROOT": str(stage / "kart-train")}
+        env = engine_environment(stage)
         if options.wandb == "off":
             return subprocess.call([sys.executable, str(search), *arguments], env=env)
 
